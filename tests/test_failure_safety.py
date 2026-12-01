@@ -70,14 +70,28 @@ class FailureSafetyTests(unittest.IsolatedAsyncioTestCase):
                 await backfill._run_for_date(date(2026, 9, 1), self.client(), writer, 'Asia/Shanghai', 11)
         writer.write_report.assert_not_called()
 
+    async def test_feishu_oauth_retries_non_json_response(self):
+        writer = FeishuWriter('test', 'test')
+        post = AsyncMock(side_effect=[
+            httpx.Response(200, text='<html>gateway response</html>'),
+            httpx.Response(200, json={'code': 0, 'access_token': 'test-token', 'expires_in': 3600}),
+        ])
+        with patch('src.output.feishu_writer.httpx.AsyncClient') as client:
+            client.return_value.__aenter__.return_value.post = post
+            self.assertEqual(await writer._fetch_tenant_token(), ('test-token', 3600))
+        self.assertEqual(post.await_count, 2)
+
     async def test_document_pagination(self):
         writer = FeishuWriter('test', 'test')
+        writer._fetch_tenant_token = AsyncMock(return_value=('test-token', 3600))
         def response(payload):
             return SimpleNamespace(success=lambda: True, raw=SimpleNamespace(content=json.dumps({'data': payload})))
         with patch.object(writer._client, 'request', side_effect=[response({'items': [{'block_id': 'a'}], 'has_more': True, 'page_token': 'next'}), response({'items': [{'block_id': 'b'}], 'has_more': False})]) as request:
             blocks = await writer._get_doc_blocks('doc')
         self.assertEqual([b['block_id'] for b in blocks], ['a', 'b'])
         self.assertEqual(request.call_count, 2)
+        writer._fetch_tenant_token.assert_awaited_once()
+        self.assertEqual(request.call_args.args[1].tenant_access_token, 'test-token')
 
     async def test_failed_insert_retains_previous_report(self):
         writer = FeishuWriter('test', 'test')
@@ -91,6 +105,7 @@ class FailureSafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_replacement_removes_only_old_blocks_after_insert(self):
         writer = FeishuWriter('test', 'test')
+        writer._fetch_tenant_token = AsyncMock(return_value=('test-token', 3600))
         old = [{'parent_id': 'doc', 'block_id': 'old1'}, {'parent_id': 'doc', 'block_id': 'old2'}]
         new = [{'parent_id': 'doc', 'block_id': 'new1'}, {'parent_id': 'doc', 'block_id': 'new2'}]
         writer._find_report_range = AsyncMock(return_value=(0, 2))

@@ -2,6 +2,7 @@ feedparser
 aiohttp
 beautifulsoup4
 openai
+httpx
 lark-oapi
 pyyaml
 pydantic

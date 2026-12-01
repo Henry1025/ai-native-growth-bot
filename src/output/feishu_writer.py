@@ -7,8 +7,11 @@ import json
 import logging
 import re
 from datetime import date
+from time import monotonic
 
+import httpx
 import lark_oapi as lark
+from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 from src.processor.screening import get_score, is_relevant, is_report_relevant, is_screening_failed
 from lark_oapi.api.docx.v1 import (
     BatchDeleteDocumentBlockChildrenRequest,
@@ -37,16 +40,78 @@ from lark_oapi.api.sheets.v3 import (
 from lark_oapi.api.sheets.v3.model import Spreadsheet, SpreadsheetBuilder
 
 logger = logging.getLogger(__name__)
+FEISHU_TOKEN_URL = "https://accounts.feishu.cn/oauth/v3/token"
+
+
+class _RetryableFeishuAuthError(RuntimeError):
+    pass
 
 
 class FeishuWriter:
     def __init__(self, app_id: str, app_secret: str, share_with_user_id: str | None = None):
+        self._app_id = app_id
+        self._app_secret = app_secret
+        self._tenant_token = ""
+        self._token_expires_at = 0.0
+        self._token_lock = asyncio.Lock()
         self._client = lark.Client.builder() \
-            .app_id(app_id) \
-            .app_secret(app_secret) \
+            .enable_set_token(True) \
             .log_level(lark.LogLevel.ERROR) \
             .build()
         self._share_with_user_id = share_with_user_id  # 要分享的用户ID（如 haochen 的飞书用户ID）
+
+    @retry(
+        retry=retry_if_exception_type(_RetryableFeishuAuthError),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(min=1, max=4),
+        before_sleep=before_sleep_log(logger, logging.WARNING),
+        reraise=True,
+    )
+    async def _fetch_tenant_token(self) -> tuple[str, int]:
+        try:
+            async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+                response = await client.post(FEISHU_TOKEN_URL, data={
+                    "grant_type": "client_credentials",
+                    "client_id": self._app_id,
+                    "client_secret": self._app_secret,
+                })
+        except httpx.TransportError as exc:
+            raise _RetryableFeishuAuthError(
+                f"Feishu OAuth transport error: {type(exc).__name__}"
+            ) from None
+
+        status = response.status_code
+        content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+        is_json = content_type == "application/json"
+        diagnostic = f"HTTP {status}, JSON content type={is_json}"
+        if status in (408, 429) or status >= 500:
+            raise _RetryableFeishuAuthError(f"Feishu OAuth transient failure: {diagnostic}")
+        if not response.is_success:
+            raise RuntimeError(f"Feishu OAuth request rejected: {diagnostic}")
+        try:
+            payload = response.json()
+        except ValueError:
+            raise _RetryableFeishuAuthError(f"Feishu OAuth invalid response: {diagnostic}") from None
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Feishu OAuth invalid response shape: {diagnostic}")
+        code = payload.get("code")
+        if type(code) is not int or code != 0:
+            safe_code = code if type(code) is int else "missing"
+            raise RuntimeError(f"Feishu OAuth returned an error: code={safe_code}, {diagnostic}")
+        token = payload.get("access_token")
+        expires_in = payload.get("expires_in")
+        if not isinstance(token, str) or not token or type(expires_in) is not int or expires_in <= 0:
+            raise RuntimeError("Feishu OAuth response missing valid access_token or expires_in")
+        return token, expires_in
+
+    async def _call_feishu(self, method, request):
+        async with self._token_lock:
+            if monotonic() >= self._token_expires_at:
+                token, expires_in = await self._fetch_tenant_token()
+                self._tenant_token = token
+                self._token_expires_at = monotonic() + expires_in - min(60, expires_in / 2)
+            option = lark.RequestOption.builder().tenant_access_token(self._tenant_token).build()
+        return await asyncio.to_thread(method, request, option)
 
     # ------------------------------------------------------------------
     # 公共接口：日报文档
@@ -254,7 +319,7 @@ class FeishuWriter:
                 .build()
             ).build()
 
-        resp = await asyncio.to_thread(self._client.docx.v1.document.create, req)
+        resp = await self._call_feishu(self._client.docx.v1.document.create, req)
         if not resp.success():
             raise RuntimeError(f"创建飞书文档失败: code={resp.code} msg={resp.msg}")
         return resp.data.document.document_id
@@ -273,7 +338,7 @@ class FeishuWriter:
                 .uri(f"/open-apis/docx/v1/documents/{doc_token}/blocks?{urlencode(query)}") \
                 .token_types({lark.AccessTokenType.TENANT}) \
                 .build()
-            resp = await asyncio.to_thread(self._client.request, req)
+            resp = await self._call_feishu(self._client.request, req)
             if not resp.success():
                 raise RuntimeError(f"Cannot read document: {resp.code} {resp.msg}")
             import json as _json
@@ -305,7 +370,7 @@ class FeishuWriter:
         req = BatchDeleteDocumentBlockChildrenRequest.builder().document_id(doc_token).block_id(doc_token).request_body(
             BatchDeleteDocumentBlockChildrenRequestBody.builder().start_index(offset).end_index(offset + len(old)).build()
         ).build()
-        resp = await asyncio.to_thread(self._client.docx.v1.document_block_children.batch_delete, req)
+        resp = await self._call_feishu(self._client.docx.v1.document_block_children.batch_delete, req)
         if not resp.success():
             raise RuntimeError(f"Replacement inserted but old section retained: {resp.code} {resp.msg}")
         return f"https://docs.feishu.cn/docx/{doc_token}"
@@ -423,7 +488,7 @@ class FeishuWriter:
                 .build()
             ).build()
 
-        resp = await asyncio.to_thread(self._client.docx.v1.document_block_children.batch_delete, req)
+        resp = await self._call_feishu(self._client.docx.v1.document_block_children.batch_delete, req)
         if not resp.success():
             raise RuntimeError(f"删除日报 Block 失败: code={resp.code} msg={resp.msg}")
         return True
@@ -442,7 +507,7 @@ class FeishuWriter:
                     .build()
                 ).build()
 
-            resp = await asyncio.to_thread(self._client.docx.v1.document_block_children.create, req)
+            resp = await self._call_feishu(self._client.docx.v1.document_block_children.create, req)
             if not resp.success():
                 raise RuntimeError(f"插入 Block 失败: code={resp.code} msg={resp.msg}")
 
@@ -458,7 +523,7 @@ class FeishuWriter:
                 .build()
             ).build()
 
-        resp = await asyncio.to_thread(self._client.sheets.v3.spreadsheet.create, req)
+        resp = await self._call_feishu(self._client.sheets.v3.spreadsheet.create, req)
         if not resp.success():
             raise RuntimeError(f"创建飞书表格失败: code={resp.code} msg={resp.msg}")
         return resp.data.spreadsheet.spreadsheet_token
@@ -474,7 +539,7 @@ class FeishuWriter:
             .spreadsheet_token(spreadsheet_token) \
             .build()
 
-        resp = await asyncio.to_thread(self._client.sheets.v3.spreadsheet_sheet.query, req)
+        resp = await self._call_feishu(self._client.sheets.v3.spreadsheet_sheet.query, req)
         if not resp.success():
             raise RuntimeError(f"查询表格 sheet 失败: code={resp.code} msg={resp.msg}")
         return resp.data.sheets or []
@@ -509,7 +574,7 @@ class FeishuWriter:
             }) \
             .build()
 
-        resp = await asyncio.to_thread(self._client.request, req)
+        resp = await self._call_feishu(self._client.request, req)
         if not resp.success():
             raise RuntimeError(f"创建日期工作表失败: code={resp.code} msg={resp.msg}")
 
@@ -534,7 +599,7 @@ class FeishuWriter:
             .token_types({lark.AccessTokenType.TENANT}) \
             .body(body) \
             .build()
-        await asyncio.to_thread(self._client.request, req)
+        await self._call_feishu(self._client.request, req)
         # 清空失败不影响主流程
 
     async def _write_spreadsheet_data(
@@ -572,7 +637,7 @@ class FeishuWriter:
             .body(body) \
             .build()
 
-        resp = await asyncio.to_thread(self._client.request, req)
+        resp = await self._call_feishu(self._client.request, req)
         if not resp.success():
             raise RuntimeError(f"写入表格数据失败: code={resp.code} msg={resp.msg}")
 
@@ -594,7 +659,7 @@ class FeishuWriter:
             .body(body) \
             .build()
 
-        resp = await asyncio.to_thread(self._client.request, req)
+        resp = await self._call_feishu(self._client.request, req)
         if not resp.success():
             logger.warning("分享文档失败: code=%s msg=%s", resp.code, resp.msg)
         else:
@@ -614,7 +679,7 @@ class FeishuWriter:
             .body(body) \
             .build()
 
-        resp = await asyncio.to_thread(self._client.request, req)
+        resp = await self._call_feishu(self._client.request, req)
         if not resp.success():
             logger.warning("分享表格失败: code=%s msg=%s", resp.code, resp.msg)
         else:
