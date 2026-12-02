@@ -364,7 +364,10 @@ class DeepSeekClient:
                     "title": item.get("title", ""),
                     "tag": item.get("tag", ""),
                     "summary": item.get("summary", ""),
-                    "original_content": item.get("original_content", "")[:2000],
+                    "category": item.get("category", ""),
+                    "original_content": item.get("original_content", "")[
+                        :9000 if item.get("category") == "earnings" else 2000
+                    ],
                 }
             )
 

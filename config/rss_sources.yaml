@@ -4,6 +4,7 @@
 #   company_blog - 公司官方博客
 #   vc_newsletter - VC/增长类 newsletter
 #   wechat - 微信公众号（via wechat2rss）
+#   earnings - 公司官方季度和年度业绩
 
 sources:
   # ── TechCrunch ──
@@ -34,6 +35,16 @@ sources:
   - name: Google Research Blog
     url: https://research.google/blog/rss
     category: company_blog
+
+  - name: Meta Investor Relations
+    url: https://investor.atmeta.com/rss/pressrelease.aspx
+    category: earnings
+    earnings_company: meta
+
+  - name: AppLovin Investor Relations
+    url: https://investors.applovin.com/rss/PressRelease.aspx
+    category: earnings
+    earnings_company: applovin
 
   # ── VC / 增长 Newsletter ──
   - name: a16z Newsletter

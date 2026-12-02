@@ -1,6 +1,7 @@
 feedparser
 aiohttp
 beautifulsoup4
+pypdf
 openai
 httpx
 lark-oapi

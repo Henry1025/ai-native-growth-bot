@@ -37,12 +37,14 @@ async def generate_report(
     )
     
     # 关联原文内容：用 url 做 key，把原始 content 合并到初筛结果中
-    url_to_content = {a["url"]: a.get("content", "") for a in original_articles}
+    articles_by_url = {a["url"]: a for a in original_articles}
     enriched = []
     for item in relevant:
         enriched_item = dict(item)
         # 保留原始 content，供深度分析模型参考（获取更多细节）
-        enriched_item["original_content"] = url_to_content.get(item.get("url", ""), "")
+        original = articles_by_url.get(item.get("url", ""), {})
+        enriched_item["original_content"] = original.get("content", "")
+        enriched_item["category"] = original.get("category", "")
         enriched.append(enriched_item)
     
     logger.info("已关联原文内容，准备送入深度分析")

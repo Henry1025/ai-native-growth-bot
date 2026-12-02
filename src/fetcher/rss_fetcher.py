@@ -11,6 +11,7 @@ import feedparser
 import yaml
 
 from .content_parser import parse_article_content
+from .earnings import EARNINGS_TEXT_LIMIT, earnings_period, fetch_earnings_documents
 
 logger = logging.getLogger(__name__)
 
@@ -96,25 +97,47 @@ async def fetch_source(
     feed = feedparser.parse(raw)
     recent_entries: list[tuple[Any, datetime]] = []
     for entry in feed.entries:
+        if category == "earnings" and not earnings_period(getattr(entry, "title", "")):
+            continue
         published_at = _parse_time(entry)
         if published_at is None:
             logger.warning("Skipping item without publish time from %s: %s", name, getattr(entry, "title", "unknown"))
             continue
+        if category == "earnings" and (
+            (report_start_time is not None and published_at < report_start_time)
+            or (report_end_time is not None and published_at >= report_end_time)
+        ):
+            continue
         if published_at >= fetch_start_time and (fetch_end_time is None or published_at < fetch_end_time):
             recent_entries.append((entry, published_at))
 
-    async def _enrich(entry: Any, published_at: datetime) -> dict:
+    async def _enrich(entry: Any, published_at: datetime) -> dict | None:
         link = getattr(entry, "link", "")
+        title = getattr(entry, "title", "").strip()
         summary_html = getattr(entry, "summary", "") or getattr(entry, "description", "") or ""
-        content = parse_article_content(summary_html, max_chars)
-        if len(content) < 200 and link:
-            full_content = await _fetch_full_content(session, link, max_chars)
-            if full_content:
-                content = full_content
+        if category == "earnings":
+            period = earnings_period(title)
+            attachment, content = (
+                await fetch_earnings_documents(session, source["earnings_company"], period)
+                if period else ("", "")
+            )
+            if attachment:
+                link = attachment
+            elif link:
+                content = await _fetch_full_content(session, link, EARNINGS_TEXT_LIMIT)
+            if len(content) < 200:
+                logger.warning("Skipping earnings item without official document text: %s", title)
+                return None
+        else:
+            content = parse_article_content(summary_html, max_chars)
+            if len(content) < 200 and link:
+                full_content = await _fetch_full_content(session, link, max_chars)
+                if full_content:
+                    content = full_content
 
         return {
             "source": name,
-            "title": getattr(entry, "title", "").strip(),
+            "title": title,
             "content": content,
             "url": link,
             "published_time": published_at.isoformat(),
@@ -122,7 +145,7 @@ async def fetch_source(
         }
 
     results = await asyncio.gather(*[_enrich(entry, published_at) for entry, published_at in recent_entries])
-    articles = [item for item in results if item["title"]]
+    articles = [item for item in results if item and item["title"]]
     if report_start_time is not None:
         articles = [
             item
